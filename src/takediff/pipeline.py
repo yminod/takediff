@@ -22,7 +22,7 @@ from takediff.features import (
 )
 from takediff.ffmpeg import convert_to_wav, probe_duration
 from takediff.report import write_outputs
-from takediff.segment import decisions_to_segments, label_frames
+from takediff.segment import decisions_to_segments, label_frames, refine_changed_regions
 
 
 def run_analysis(inputs: AnalysisInputs, config: AnalysisConfig) -> dict:
@@ -71,6 +71,8 @@ def run_analysis(inputs: AnalysisInputs, config: AnalysisConfig) -> dict:
 
     decision_times = np.arange(0.0, new_duration, config.decision_hop_sec, dtype=np.float32)
     mapped_old_times = np.asarray(old_from_new(decision_times), dtype=np.float32)
+    offsets = mapped_old_times - decision_times
+    offset_deltas = compute_offset_deltas(offsets, config.decision_hop_sec, config.smoothing_sec)
     score_series = compute_score_series(
         old_features,
         old_frame_times,
@@ -90,8 +92,18 @@ def run_analysis(inputs: AnalysisInputs, config: AnalysisConfig) -> dict:
         mapped_old_times,
         score_series,
         instability,
+        offsets,
+        offset_deltas,
         config.same_threshold,
         config.changed_threshold,
+        config.offset_change_threshold_sec,
+        config.offset_large_threshold_sec,
+    )
+    decisions = refine_changed_regions(
+        decisions,
+        hop_sec=config.decision_hop_sec,
+        changed_threshold=config.changed_threshold,
+        offset_change_threshold_sec=config.offset_change_threshold_sec,
     )
     segments = decisions_to_segments(decisions, config.decision_hop_sec, config.min_segment_duration_sec)
     evaluation = evaluate_changed_coverage(segments, new_from_old) if inputs.evaluate_sample else None
@@ -99,6 +111,8 @@ def run_analysis(inputs: AnalysisInputs, config: AnalysisConfig) -> dict:
         alignment_points=alignment_points,
         decision_times=decision_times,
         mapped_old_times=mapped_old_times,
+        offsets=offsets,
+        offset_deltas=offset_deltas,
         scores=score_series,
         instability=instability,
         config=config,
@@ -187,6 +201,8 @@ def build_diagnostics(
     alignment_points,
     decision_times: np.ndarray,
     mapped_old_times: np.ndarray,
+    offsets: np.ndarray,
+    offset_deltas: np.ndarray,
     scores: np.ndarray,
     instability: np.ndarray,
     config: AnalysisConfig,
@@ -194,12 +210,12 @@ def build_diagnostics(
     new_duration: float,
 ) -> dict:
     slope_times, slopes = compute_alignment_slopes(alignment_points)
-    offsets = mapped_old_times - decision_times
     suspicious_regions = summarize_suspicious_regions(
         decision_times=decision_times,
         scores=scores,
         instability=instability,
         offsets=offsets,
+        offset_deltas=offset_deltas,
         config=config,
     )
     return {
@@ -207,6 +223,7 @@ def build_diagnostics(
             "alignment_point_count": len(alignment_points),
             "max_abs_offset_sec": float(np.max(np.abs(offsets))) if offsets.size else 0.0,
             "median_abs_offset_sec": float(np.median(np.abs(offsets))) if offsets.size else 0.0,
+            "max_abs_offset_delta_sec": float(np.max(np.abs(offset_deltas))) if offset_deltas.size else 0.0,
             "max_score": float(np.max(scores)) if scores.size else 0.0,
             "p95_score": float(np.percentile(scores, 95)) if scores.size else 0.0,
             "max_instability": float(np.max(instability)) if instability.size else 0.0,
@@ -222,13 +239,15 @@ def build_diagnostics(
                 "new_time": float(new_time),
                 "old_time": float(old_time),
                 "offset_sec": float(offset),
+                "offset_delta_sec": float(offset_delta),
                 "score": float(score),
                 "instability": float(unstable),
             }
-            for new_time, old_time, offset, score, unstable in zip(
+            for new_time, old_time, offset, offset_delta, score, unstable in zip(
                 decision_times,
                 mapped_old_times,
                 offsets,
+                offset_deltas,
                 scores,
                 instability,
                 strict=False,
@@ -247,12 +266,17 @@ def summarize_suspicious_regions(
     scores: np.ndarray,
     instability: np.ndarray,
     offsets: np.ndarray,
+    offset_deltas: np.ndarray,
     config: AnalysisConfig,
 ) -> list[dict]:
     flags = (
         (scores >= config.changed_threshold)
         | (instability >= 0.35)
-        | (np.abs(offsets - np.median(offsets if offsets.size else np.array([0.0]))) >= 3.0)
+        | (np.abs(offset_deltas) >= config.offset_change_threshold_sec)
+        | (
+            np.abs(offsets - np.median(offsets if offsets.size else np.array([0.0])))
+            >= config.offset_large_threshold_sec
+        )
     )
     regions: list[dict] = []
     start: int | None = None
@@ -260,10 +284,10 @@ def summarize_suspicious_regions(
         if flagged and start is None:
             start = index
         elif not flagged and start is not None:
-            regions.append(build_region(decision_times, scores, instability, offsets, start, index))
+            regions.append(build_region(decision_times, scores, instability, offsets, offset_deltas, start, index))
             start = None
     if start is not None:
-        regions.append(build_region(decision_times, scores, instability, offsets, start, len(flags)))
+        regions.append(build_region(decision_times, scores, instability, offsets, offset_deltas, start, len(flags)))
     return sorted(regions, key=lambda item: item["priority"], reverse=True)[:20]
 
 
@@ -272,6 +296,7 @@ def build_region(
     scores: np.ndarray,
     instability: np.ndarray,
     offsets: np.ndarray,
+    offset_deltas: np.ndarray,
     start: int,
     end: int,
 ) -> dict:
@@ -279,6 +304,7 @@ def build_region(
     region_scores = scores[region_slice]
     region_instability = instability[region_slice]
     region_offsets = offsets[region_slice]
+    region_offset_deltas = offset_deltas[region_slice]
     return {
         "new_start": float(decision_times[start]),
         "new_end": float(decision_times[end - 1] + (decision_times[1] - decision_times[0] if decision_times.size > 1 else 0.5)),
@@ -287,7 +313,8 @@ def build_region(
         "mean_instability": float(np.mean(region_instability)),
         "max_instability": float(np.max(region_instability)),
         "mean_offset_sec": float(np.mean(region_offsets)),
-        "priority": float(np.max(region_scores) + np.max(region_instability)),
+        "max_abs_offset_delta_sec": float(np.max(np.abs(region_offset_deltas))),
+        "priority": float(np.max(region_scores) + np.max(region_instability) + np.max(np.abs(region_offset_deltas))),
     }
 
 
@@ -296,3 +323,11 @@ def downsample_alignment_points(alignment_points, max_points: int) -> list:
         return alignment_points
     indices = np.linspace(0, len(alignment_points) - 1, num=max_points, dtype=int)
     return [alignment_points[index] for index in indices]
+
+
+def compute_offset_deltas(offsets: np.ndarray, hop_sec: float, smoothing_sec: float) -> np.ndarray:
+    if offsets.size == 0:
+        return offsets
+    deltas = np.diff(offsets, prepend=offsets[0])
+    width = seconds_to_frames(max(hop_sec, smoothing_sec / 2.0), hop_sec)
+    return moving_average(np.abs(deltas), width)

@@ -18,6 +18,8 @@ class AnalysisConfig:
     min_segment_duration_sec: float = 0.5
     same_threshold: float = 0.18
     changed_threshold: float = 0.32
+    offset_change_threshold_sec: float = 0.20
+    offset_large_threshold_sec: float = 1.50
 
     def validate(self) -> None:
         if self.same_threshold >= self.changed_threshold:

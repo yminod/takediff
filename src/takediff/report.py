@@ -74,6 +74,7 @@ def build_html(summary: dict, segments: list[Segment], evaluation: dict | None, 
         f"<td>{item['max_score']:.3f}</td>"
         f"<td>{item['max_instability']:.3f}</td>"
         f"<td>{item['mean_offset_sec']:.2f}s</td>"
+        f"<td>{item['max_abs_offset_delta_sec']:.2f}s</td>"
         "</tr>"
         for item in diagnostics["suspicious_regions"]
     )
@@ -96,6 +97,12 @@ def build_html(summary: dict, segments: list[Segment], evaluation: dict | None, 
         color="#1f618d",
         y_max=max(1.0, diagnostics_summary["max_abs_offset_sec"]),
         symmetric=True,
+    )
+    offset_delta_svg = build_trace_svg(
+        diagnostics["decision_trace"],
+        key="offset_delta_sec",
+        color="#7d3c98",
+        y_max=max(1.0, diagnostics_summary["max_abs_offset_delta_sec"]),
     )
     return f"""<!doctype html>
 <html lang="en">
@@ -134,6 +141,7 @@ def build_html(summary: dict, segments: list[Segment], evaluation: dict | None, 
     <div class="card"><strong>Changed ratio</strong><br>{summary['changed_ratio']:.3f}</div>
     <div class="card"><strong>Uncertain ratio</strong><br>{summary['uncertain_ratio']:.3f}</div>
     <div class="card"><strong>Max abs offset</strong><br>{diagnostics_summary['max_abs_offset_sec']:.2f}s</div>
+    <div class="card"><strong>Max offset delta</strong><br>{diagnostics_summary['max_abs_offset_delta_sec']:.2f}s</div>
     <div class="card"><strong>P95 instability</strong><br>{diagnostics_summary['p95_instability']:.3f}</div>
   </section>
   {evaluation_html}
@@ -143,8 +151,9 @@ def build_html(summary: dict, segments: list[Segment], evaluation: dict | None, 
     <div class="chart"><h3>Distance score over new timeline</h3>{score_svg}</div>
     <div class="chart"><h3>Alignment instability over new timeline</h3>{instability_svg}</div>
     <div class="chart"><h3>Old-new offset over new timeline</h3>{offset_svg}</div>
+    <div class="chart"><h3>Offset delta over new timeline</h3>{offset_delta_svg}</div>
     <table>
-      <thead><tr><th>Start</th><th>End</th><th>Max score</th><th>Max instability</th><th>Mean offset</th></tr></thead>
+      <thead><tr><th>Start</th><th>End</th><th>Max score</th><th>Max instability</th><th>Mean offset</th><th>Max offset delta</th></tr></thead>
       <tbody>{suspicious_rows}</tbody>
     </table>
   </section>

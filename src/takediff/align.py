@@ -35,7 +35,7 @@ def compute_alignment(
             new_time=float(new_times[-1]),
         )
     )
-    points = deduplicate_points(points)
+    points = sanitize_alignment_points(points)
     return points
 
 
@@ -50,12 +50,21 @@ def smooth_monotonic_indices(indices: np.ndarray, max_index: int) -> np.ndarray:
     return np.clip(smoothed, 0, max_index)
 
 
-def deduplicate_points(points: list[AlignmentPoint]) -> list[AlignmentPoint]:
+def sanitize_alignment_points(points: list[AlignmentPoint]) -> list[AlignmentPoint]:
     deduped: list[AlignmentPoint] = []
     for point in points:
         if deduped and point.old_time == deduped[-1].old_time and point.new_time == deduped[-1].new_time:
             continue
+        if deduped and (point.old_time <= deduped[-1].old_time or point.new_time <= deduped[-1].new_time):
+            continue
         deduped.append(point)
+    if len(deduped) == 1:
+        deduped.append(
+            AlignmentPoint(
+                old_time=deduped[0].old_time + 1e-3,
+                new_time=deduped[0].new_time + 1e-3,
+            )
+        )
     return deduped
 
 
@@ -83,7 +92,7 @@ def build_time_mapper(points: list[AlignmentPoint]) -> tuple[interp1d, interp1d]
 
 def estimate_alignment_instability(points: list[AlignmentPoint], query_times: np.ndarray) -> np.ndarray:
     if len(points) < 3:
-        return np.ones_like(query_times, dtype=np.float32)
+        return np.zeros_like(query_times, dtype=np.float32)
     old_times = np.array([point.old_time for point in points], dtype=np.float32)
     new_times = np.array([point.new_time for point in points], dtype=np.float32)
     slopes = np.diff(old_times) / np.maximum(np.diff(new_times), 1e-4)
